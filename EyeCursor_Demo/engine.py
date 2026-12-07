@@ -1,5 +1,4 @@
 import numpy as np
-from collections import deque
 RATE=250
 GROUPS={0:('LEFT','RIGHT'),1:('UP','DOWN')}
 LABELS=('CENTER','LEFT','RIGHT','UP','DOWN')
@@ -31,56 +30,22 @@ def analyze(record,ch):
 def learn(records):
     rules={};warnings=[]
     for ch,labels in GROUPS.items():
+        # Resting noise floor for this channel, measured once from CENTER trials.
+        quiet=[r['features'][ch]['noise'] for r in records if r['label']=='CENTER']
+        floor=float(np.median(quiet)) if quiet else 0.
         for label in labels:
             fs=[r['features'][ch] for r in records if r['label']==label and r['accepted']];fs=[f for f in fs if f['last_sign']]
             if len(fs)<3:continue
             sign=1 if sum(f['last_sign'] for f in fs)>0 else -1
             good=[f for f in fs if f['last_sign']==sign]
             if len(good)/len(fs)<.75:warnings.append(label+' inconsistent last crossing');continue
-            quiet=[r['features'][ch]['noise'] for r in records if r['label']=='CENTER']
-            noise=max(float(np.median([f['noise'] for f in good])),float(np.median(quiet)) if quiet else 0)
+            noise=max(float(np.median([f['noise'] for f in good])),floor)
             threshold=max(35.,2*noise+1)
             rules[label]=dict(sign=sign,threshold=threshold,samples=len(good))
         a,b=labels
         if a in rules and b in rules and rules[a]['sign']==rules[b]['sign']:
             warnings.append(f'A{ch}: both directions have same final polarity; retrain');rules.pop(a);rules.pop(b)
     return dict(version=6,rate=RATE,rules=rules,warnings=warnings)
-
-class Detector:
-    def __init__(self,rules,window_ms=WINDOW_MS):
-        self.buffer=deque(maxlen=5);self.rules=rules;self.window=round(window_ms/4);self.base=None;self.warm=[];self.event=None;self.quiet=0;self.armed=False;self.lock=0;self.last_features=None;self.candidate=[]
-        self.thresholds={s:min([r['threshold'] for r in rules.values() if r['sign']==s] or [min([r['threshold'] for r in rules.values()] or [5])]) for s in (-1,1)}
-    def feed(self,v):
-        if not self.rules:return None
-        if not 0<v<1023:self.buffer.clear();self.lock=0;self.base=None;self.warm=[];self.event=None;self.candidate=[];self.quiet=0;self.armed=False;return None
-        self.buffer.append(v)
-        if len(self.buffer)<5:return None
-        v=sum(self.buffer)/5
-        if self.base is None:
-            self.warm.append(v)
-            if len(self.warm)>=RATE:self.base=float(np.median(self.warm));self.warm=[]
-            return None
-        d=v-self.base;th=min(self.thresholds.values());sign=1 if d>=self.thresholds[1] else -1 if d<=-self.thresholds[-1] else 0
-        if self.event is not None:
-            self.event.append(v)
-            if len(self.event)<self.window:return None
-            runs=crossings(self.event,self.base,self.thresholds);self.event=None;self.quiet=0;self.armed=False;self.lock=125
-            self.last_features={'crossings':runs,'last_sign':runs[-1]['sign'] if runs else 0,'baseline':self.base}
-            if runs:
-                for label,r in self.rules.items():
-                    if r['sign']==runs[-1]['sign']:return label
-            return None
-        if self.lock>0:self.lock-=1;return None
-        if self.candidate:
-            if sign and sign==self.candidate[0][0]:self.event=[self.candidate[0][1],v];self.candidate=[];return None
-            self.candidate=[]
-        if abs(d)<th*.5:
-            self.quiet+=1;self.base+=.008*d
-            if self.quiet>=25:self.armed=True
-        elif self.armed and sign:self.candidate=[(sign,v)]
-        else:self.quiet=0
-        return None
-
 
 def reprocess(records):
     for r in records:
@@ -95,3 +60,63 @@ def reprocess(records):
         r['accepted']=bool(r['label']=='CENTER' or (f['crossings'] and f['saturation']<.05))
         r['filtered']=[filtered(np.asarray(r['raw'])[:,ch]).tolist() for ch in (0,1)]
     return records
+
+
+def peak_deviation(record,ch):
+    """Peak filtered deviation of the action segment from the rest baseline."""
+    rest=filtered(np.asarray(record['rest'],float)[:,ch])[-250:]
+    base=float(np.median(rest))
+    act=filtered(np.asarray(record['raw'],float)[:,ch])
+    return float(np.max(np.abs(act-base)))
+
+
+def suggest_thresholds(records,fraction=.5,floor=25.):
+    """Per-direction detection thresholds derived from measured gesture amplitude.
+
+    learn() only ever yields max(35, 2*noise+1). On a clean signal the noise term
+    is ~8 counts, so that expression pins to its 35 floor for every direction and
+    carries no information about how large the gestures actually are -- and
+    Controller never read it anyway. This instead sets each threshold to a
+    fraction of the WEAK end (20th percentile) of that direction's recorded
+    peaks, so nearly every genuine gesture clears it while staying well clear of
+    the resting noise floor.
+
+    Returns (thresholds, detail) where thresholds maps direction -> int counts.
+    """
+    out={};detail={}
+    for ch,labels in GROUPS.items():
+        quiet=[r['features'][ch]['noise'] for r in records if r['label']=='CENTER']
+        noise=float(np.median(quiet)) if quiet else 0.
+        for label in labels:
+            ps=[peak_deviation(r,ch) for r in records
+                if r['label']==label and r['accepted']]
+            if len(ps)<3:continue
+            p20=float(np.percentile(ps,20))
+            th=max(floor,4*noise,fraction*p20)
+            out[label]=int(round(th))
+            detail[label]=dict(trials=len(ps),noise=round(noise,1),
+                               weakest=round(min(ps),1),p20=round(p20,1),
+                               median=round(float(np.median(ps)),1),
+                               threshold=out[label])
+    return out,detail
+
+
+def axis_report(records):
+    """Per-direction intended-channel vs other-channel peak ratio.
+
+    A ratio near or below 1 means the gesture put as much signal on the WRONG
+    channel as the right one. That is diagonal eye movement or electrode
+    placement, and it CANNOT be fixed by changing thresholds -- lowering them
+    makes it worse, because the crosstalk then also crosses and the event is
+    rejected as a competing-channel ambiguity.
+    """
+    out={}
+    for ch,labels in GROUPS.items():
+        for label in labels:
+            rs=[(peak_deviation(r,ch),peak_deviation(r,1-ch)) for r in records
+                if r['label']==label and r['accepted']]
+            if not rs:continue
+            a=float(np.median([x[0] for x in rs]));b=float(np.median([x[1] for x in rs]))
+            out[label]=dict(intended=round(a,1),other=round(b,1),
+                            ratio=round(a/max(b,1e-9),2),trials=len(rs))
+    return out
