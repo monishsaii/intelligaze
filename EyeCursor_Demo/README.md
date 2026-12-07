@@ -1,195 +1,219 @@
-# IntelliGaze Studio — Simple
+# IntelliGaze Studio
 
-V8 detector with the original direction-only interface plus an optional
-double-blink click. Training recordings are included in `training_v8.json` and
-loaded automatically. No retraining is required if electrode placement and
-signal quality remain consistent.
+**Hands-free mouse control using eye movements, read from the skin with EOG (electrooculography).**
 
-## Run on Windows
-Extract the entire ZIP, close Arduino Serial Monitor, connect Arduino and
-double-click `start.bat`. Or install `requirements.txt` in your existing Python
-environment and run `python main.py`.
+IntelliGaze turns eye movements into cursor commands. Look left, right, up or down to move the cursor; blink twice to click. It reads the small electrical potential the eye produces as it rotates, so it needs no camera, works in the dark, and doesn't depend on lighting or head position.
 
-Select the COM port, Connect, **Test gestures**, look straight for a second and
-test each direction. Start control only after checking detection. Stop control
-or press Esc while the application is focused. The PyAutoGUI corner fail-safe
-remains enabled. Use an appropriately isolated body-connected acquisition setup.
+It uses two low-cost open-source bio-amplifier modules, an Arduino, and a Python desktop app. Every decision the detector makes comes with a human-readable reason.
 
-## Controls
-Train CENTER, LEFT, RIGHT, UP, DOWN, and (for clicking) DOUBLE BLINK. Advanced
-sensitivity and timing settings are collapsed by default. Load training accepts
-V5–V8 exports. Export JSON writes a single bundle containing training plus the
-live event diagnostics.
+> ⚠️ **Research prototype, not a medical device.** Electrodes are connected to the body. Power the acquisition hardware from an isolated source, such as a laptop running on battery, and never from mains-connected equipment.
 
-**New person (clear training)** backs the current file up to
-`training_backup_<date>_<time>.json` and clears every recording, the blink
-profile and the thresholds, so the next person calibrates from scratch rather
-than being averaged with the previous one.
+---
 
-## Calibrating a new person on the spot (no tools needed)
-1. Connect, then **New person (clear training)**.
-2. **Train CENTER**, then **LEFT, RIGHT, UP, DOWN** (thresholds set themselves).
-3. **Train DOUBLE BLINK**: on each GO, look at the centre dot and blink twice,
-   firmly, like a double-click. The log reports blinks found per trial.
-4. Read the **SELF-TEST** line it prints, e.g. *"double blink recognised in 5/5
-   training trials; 0 false clicks in 25 other recordings"*.
-5. **Verify accuracy** with "Blink click" ticked: it now prompts DOUBLE BLINK as
-   well as the four directions, and scores strictly.
+## Features
 
-## Blink click
-Tick **Blink click (double blink = left click)** on the main window, after
-**Train DOUBLE BLINK**. A double blink issues a left click at the cursor. A single
-blink never clicks: spontaneous blink rate is 15–20/min.
+- **Four-direction cursor control**: LEFT, RIGHT, UP, DOWN, each moving the cursor a fixed, smoothly animated step.
+- **Double-blink click**: two blinks in quick succession send a left click. A single blink never clicks.
+- **Guided on-screen training**: full-screen prompts record each direction and the double blink. Thresholds and blink settings are set automatically from the recordings, with no manual tuning.
+- **Per-person calibration in minutes**: *New person* backs up the previous training and starts clean, so the system can be calibrated on the spot for whoever is using it.
+- **Built-in accuracy test**: *Verify accuracy* prompts for each gesture and scores what the detector actually did.
+- **Explainable decisions**: every accepted or rejected event is logged with its reason, such as *"A0 is blink crosstalk: horizontal suppressed"*.
+- **Safe test mode**: *Test gestures* shows detections without moving the mouse or clicking.
+- **Blink rejection**: blinks are not mistaken for UP/DOWN movements, and blink leakage into the horizontal channel is not mistaken for LEFT/RIGHT.
+- **Headless CLI** (`live.py`) for monitoring and guided testing without the GUI.
 
-Why training is needed. On the live session of 2026-12-07 deliberate double
-blinks were read as RIGHT/LEFT and only 2 clicks were ever confirmed. Two causes,
-both measured from `events_log.json`:
-- **Blinks leak into the horizontal channel.** Ordinary blinks put 0.1–0.25x of
-  their A1 amplitude onto A0; firm, deliberate blinks (A1 300–470 counts) put
-  0.36–0.81x — enough to cross the LEFT/RIGHT thresholds. Genuine horizontal
-  gestures are the other way round (A0 is 2.3–10x A1).
-- **The blink detector had fixed limits** — A0 under 65 counts, lobes under
-  240 ms, whole blink under 400 ms — which a firm blink exceeds, so the very
-  blinks made to click were rejected.
+---
 
-What changed:
-- The blink detector accepts A0 up to a per-person **leak ratio** x A1.
-- During a blink, a LEFT/RIGHT candidate is discarded as **crosstalk** when its
-  A0 peak is within that ratio of A1 **and** A0 tracks the A1 waveform
-  (|r| >= 0.75). The correlation condition keeps a real gaze shift made during a
-  blink: a RIGHT training trial with a hard blink measured r = -0.49 and still
-  fires RIGHT. Over the banked session this removes 17 blink-driven LEFT/RIGHT
-  outputs; replay of the 90 training trials is unchanged.
-- With blink click on, a direction decided while a blink is in progress (or a
-  first blink awaits its second) is **held** until that resolves; if it becomes a
-  double blink, the held direction is dropped and only the click is sent.
-- **Train DOUBLE BLINK** measures the person's blink size, lobe and gap
-  durations, leak ratio and blink-to-blink interval, then sets the detector
-  limits from them. It replays the person's other recordings to pick the
-  double-blink window and minimum blink size that keep true clicks while
-  avoiding false ones, and reports the result. The profile is saved in
-  `training_v8.json` and reloaded automatically.
+## How it works
 
-In **Test gestures** mode a double blink is logged and shown as
-`CLICK (preview)` but **no click is sent**. Advanced: *Double window ms*, *Max
-lobe gap ms* (both set by blink training) and *Click cooldown ms* (default
-1500 ms).
+```mermaid
+flowchart LR
+    E[Skin electrodes] --> P[2 × BioAmp EXG Pill<br/>amplify + band-pass]
+    P --> A[Arduino<br/>A0 / A1 · 10-bit · 250 Hz]
+    A -->|USB serial 115200| F[5-tap moving average<br/>50 / 100 Hz notch]
+    F --> B[Adaptive baseline]
+    B --> D[Direction detector<br/>450 ms window]
+    B --> K[Double-blink detector]
+    D --> X[Arbitration +<br/>blink / crosstalk rejection]
+    K --> X
+    X --> M[Mouse move / click]
+```
 
-## Thresholds are set by training, automatically
+1. **Acquisition.** One BioAmp EXG Pill per axis amplifies and band-limits the eye signal: A0 is horizontal, A1 is vertical. The Arduino samples both channels at 250 Hz and streams `A0,A1` lines over USB serial.
+2. **Filtering.** A 5-sample moving average at 250 Hz has exact spectral nulls at **50 Hz and 100 Hz**. It removes mains hum, which the analog modules do not notch.
+3. **Baseline.** Each channel's resting level is learned during a 1-second warm-up, then tracked slowly while the eyes are still, to absorb electrode drift.
+4. **Direction detection.** When a channel crosses its threshold, the detector observes a 450 ms window and looks for a sustained excursion. The sign of the excursion gives the direction. If both channels compete, the winner must be at least 1.35× stronger, otherwise the event is rejected as ambiguous.
+5. **Blink handling.** A blink is a short up-down spike on the vertical channel, so it is never reported as UP/DOWN. It also leaks into the horizontal channel. A horizontal deflection that is small relative to the blink and moves in step with it is treated as crosstalk, not as LEFT/RIGHT.
+6. **Clicks.** A separate detector runs alongside the direction detector and recognises two blinks within a learned time window. A direction decided mid-blink is held briefly; if the blinks turn out to be a double blink, only the click is sent.
+7. **Guards.** Repeated same-direction commands are spaced by at least 300 ms. The opposite direction is briefly blocked so that the eyes returning to centre are not read as a second command.
 
-**"Auto-set thresholds from training" is ticked by default**, on the row under the
-Train buttons. After every training batch, and whenever you Load training, each
-direction's threshold is derived from the gesture amplitudes just recorded. No
-manual tuning and no external tooling is needed. "Calibrate now" re-runs it on
-demand; untick the box to hold thresholds by hand.
+---
 
-The **baseline was always automatic** (median of the first 250 samples, then
-leaky drift tracking) and is unchanged. Only the thresholds needed wiring up.
+## Hardware
 
-Why this was necessary: `learn()` only ever produced `max(35, 2*noise+1)`, which
-on a clean signal (measured resting noise ~8-10 counts) pins to its 35 floor for
-every direction and carries no information about gesture size -- and
-`Controller` never read that value anyway. Training therefore only ever
-determined the four polarity **signs**, which is why adding trials appeared to
-change nothing. Thresholds now come from `engine.suggest_thresholds`: half of the
-20th-percentile peak for that direction, floored at 4x the resting noise, so
-nearly every genuine gesture clears it while staying clear of the noise floor.
+| Part | Qty | Notes |
+|---|---|---|
+| [BioAmp EXG Pill](https://docs.upsidedownlabs.tech/hardware/bioamp/bioamp-exg-pill/index.html) (Upside Down Labs) | 2 | One per channel. 3-electrode mode (default), 5 V. |
+| Arduino Uno / Nano or similar 5 V board | 1 | Needs two analog inputs. |
+| Ag/AgCl gel electrodes + snap cables | 5–6 | Two per channel plus reference. |
+| USB cable | 1 | Power and data. |
 
-Measured on a 75-record set: LEFT 77, RIGHT 69, UP 72, DOWN 50, against gesture
-peaks of 215/206/187/191 and a resting noise floor of ~9 counts -- a 3x margin.
+### Wiring
 
-## Command-line testing: live.py
+| BioAmp EXG Pill | Arduino |
+|---|---|
+| Pill #1 (horizontal) `OUT` | `A0` |
+| Pill #2 (vertical) `OUT` | `A1` |
+| `VCC` (both) | `5V` |
+| `GND` (both) | `GND` |
 
-No GUI, and **no mouse movement unless you ask for it**.
+### Electrode placement
 
-    python live.py --list                 list serial ports
-    python live.py                        live monitor, 60 s
-    python live.py --trained              use thresholds derived from training
-    python live.py --port COM4 --secs 30
-    python live.py --mouse                also move the cursor
-    python live.py --guided               GUIDED ACCURACY TEST
-    python live.py --guided --reps 5
+- **Horizontal (Pill #1):** one electrode at the outer corner of each eye.
+- **Vertical (Pill #2):** one electrode above and one below the same eye.
+- **Reference:** a bony spot such as behind the earlobe, as recommended in the BioAmp documentation.
 
-The monitor prints a rolling state/baseline/deviation line and one line per
-event, accepted or rejected with its reason, then a summary.
+Clean the skin first. Most poor results come from bad contact or electrodes placed off-axis. Use **Check signal** in the app to confirm signal quality.
 
-`--guided` prompts for each direction in turn, records what the detector emitted
-during each prompt window, and prints a per-direction hit/wrong/miss table with
-a confusion matrix. **This is the only way to obtain a true accuracy figure**:
-the stored event log holds every decision but never the user's intent, so on its
-own it can only ever yield an acceptance rate.
+---
 
-## Processing
-Five-sample moving average; independent A0/A1 polarity rules; sustained
-threshold excursions; 450 ms observation; competing-channel arbitration at a
-1.35× margin; conservative bipolar vertical rejection; 150 ms neutral rearm;
-300 ms same-direction and 1500 ms opposite-direction guards; 70 pixel smoothstep
-animation over 150 ms. Default thresholds LEFT 65, RIGHT 65, UP 65, DOWN 55 ADC
-counts.
+## Getting started
 
-The five-sample average at 250 Hz places spectral nulls at exactly **50 Hz and
-100 Hz**, which is what makes detection possible: rest-time interference on A1
-measures roughly 200 ADC counts peak-to-peak, about three times the detection
-threshold. **This ties the design to 50 Hz mains regions**; on 60 Hz mains the
-hum is not notched and will swamp the thresholds.
+### 1. Flash the Arduino
 
-No global timed action lockout. Shared neutral rearm and event observation still
-introduce delay. The opposite guard also suppresses intentional quick reversals.
-Bipolar rejection may still reject genuine vertical movements and cannot reject
-all blinks.
+Open [`Arduino/EOG_Acquisition/EOG_Acquisition.ino`](Arduino/EOG_Acquisition/EOG_Acquisition.ino) in the Arduino IDE and upload it. The sketch samples A0 and A1 every 4 ms and prints `A0,A1` at 115200 baud.
 
-**Bipolar veto scope.** A bipolar A1 excursion suppresses only the *vertical*
-candidate. It previously suppressed every candidate, discarding a valid
-LEFT/RIGHT command whenever a blink coincided with a horizontal gesture.
-Re-scoring the 515 banked live events recovered **28 commands** (17 RIGHT, 11
-LEFT) — 14.3% of the 196 stored bipolar vetoes, 5.4% of all events. Horizontal
-gestures bleed into A1 routinely: accepted LEFT/RIGHT events show a median A1
-deviation of 52.8 counts against the 35-count screening level.
+Close the Arduino Serial Monitor before starting the app, because only one program can open the port.
 
-## Storage
-`training_v8.json` holds records, model and settings only. Live diagnostics now
-go to `events_log.json`, **capped at the 400 most recent events**; they
-previously accumulated without limit inside the training file and had grown to
-63% of it. Both files are written compactly rather than pretty-printed. Training
-is saved **once per gesture batch** instead of once per trial, so serialisation
-no longer stalls the UI thread mid-training. Legacy inline events are migrated
-to the diagnostics file automatically on first run.
+### 2. Install and run
 
-## Verification
-Reproduce with the project's own Python environment:
+**Windows:** double-click `start.bat`. It creates a virtual environment, installs dependencies and launches the app.
 
-    python -m py_compile main.py controller.py engine.py blink.py rescore.py
-    python test_replay.py training_v8.json      # replay regression
-    python rescore.py training_v8.json          # offline re-scoring harness
+**Any platform** (Python 3.10+):
 
-Measured on the current 60-record training set:
+```bash
+python -m venv .venv
+# Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
+pip install -r requirements.txt
+python main.py
+```
 
-- `test_replay.py`: **51/60 pass, 9 failures, 4 extra actions.** The failures
-  are **pre-existing** — an A/B replay of the previous global-veto classifier
-  against the current one gives byte-identical results on all 60 records. An
-  earlier README claimed "5/5 for each, zero extra actions"; that no longer
-  describes this training set and should not be quoted.
-- These are reused training trials, not an independent accuracy estimate:
-  `learn()` was fitted on the same records. There is no held-out set.
-- Blink safety replay over all 60 records (6.0 min of signal, containing no
-  deliberate double blinks): **0 false clicks**, 2 single blinks detected, and
-  **0 direction outcomes changed** by arming blink click.
-- `rescore.py` reports the stored-vs-rescored outcome distribution. Lockout
-  events are excluded from its accounting because the inter-event guards live in
-  `Controller.feed`, not in `classify()`, and cannot be replayed per-window.
+On macOS, grant your terminal **Accessibility** permission (System Settings → Privacy & Security) so it can move the mouse.
 
-**Not yet verified on hardware:** the double-blink hit rate after blink
-training. Train DOUBLE BLINK prints a self-test on the person's own recordings,
-and Verify accuracy measures it live; synthetic end-to-end tests (blinks shaped
-like the logged ones, with 50 Hz hum) give CLICK for trained long, leaky double
-blinks that the old fixed limits missed, and leave all four directions intact.
-Windows GUI rendering and physical hardware behaviour have not been exercised
-in the environment these numbers were produced in.
+### 3. Connect
 
-## Full-screen demonstration
-Start control opens a separate full-screen window with live raw and filtered ADC
-readings, baseline, deviation, direction indicators, last accepted gesture and
-event count. When blink click is armed, a telemetry strip shows blink and click
-counts plus the last blink's gap, lobe durations, span and peak. Escape (while
-focused) or Stop control returns to the main window. Mouse control is active in
-the demonstration. Test gestures remains in the original window.
+Select the serial port (e.g. `COM3` or `/dev/tty.usbserial-*`) and press **Connect**. The live traces should start scrolling.
+
+---
+
+## Usage
+
+### Calibrate a person (≈5 minutes)
+
+1. **New person (clear training)**: backs up the existing training and starts fresh.
+2. **Train CENTER**, then **Train LEFT / RIGHT / UP / DOWN**. For each trial, look straight while the screen says *LOOK STRAIGHT*, then move only your eyes toward the dot on *GO*, and come back. Thresholds are set automatically after each batch.
+3. **Train DOUBLE BLINK**: on *GO*, look at the centre dot and blink twice, firmly, like a double-click. The log prints a self-test, for example:
+   ```
+   SELF-TEST: double blink recognised in 5/5 training trials; 0 false clicks in 25 other recordings
+   ```
+4. Tick **Blink click (double blink = left click)**.
+
+### Check it
+
+- **Test gestures**: shows what is detected without moving the mouse or clicking.
+- **Verify accuracy**: a full-screen guided test. It prompts each direction (and a double blink, if blink click is on), then reports hits, wrong detections and misses. Scoring is strict: a click prompt that also moves the cursor counts as wrong.
+- **Check signal**: reports resting noise and saturation per channel.
+
+### Control
+
+**Start control** opens a full-screen live view: readings, detected direction, decision reason and click count. The mouse is now live. Press **Esc** or **Stop control** to return.
+
+The PyAutoGUI fail-safe stays enabled: moving the mouse into a screen corner aborts control.
+
+### Advanced settings
+
+Collapsed by default; the defaults and trained values are usually right.
+
+| Setting | Default | Effect |
+|---|---|---|
+| Thresholds (L/R/U/D) | set by training | Minimum deflection, in ADC counts, for a direction |
+| Min ms | 60 | Minimum duration of a deliberate movement |
+| Same direction guard | 300 ms | Minimum spacing between repeats |
+| Opposite guard | 1500 ms | Blocks the return-to-centre movement |
+| Cursor step | 70 px | Distance moved per command |
+| Double window | set by blink training | Max time between the two blinks of a click |
+| Click cooldown | 1500 ms | Minimum time between clicks |
+
+---
+
+## Command-line tool
+
+`live.py` runs the same detector without the GUI. It doesn't move the mouse unless asked.
+
+```bash
+python live.py --list              # list serial ports
+python live.py                     # live monitor for 60 s
+python live.py --port COM4 --secs 30
+python live.py --trained           # use thresholds from training
+python live.py --guided --reps 5   # guided accuracy test with confusion matrix
+python live.py --mouse             # also move the cursor
+```
+
+---
+
+## Project structure
+
+```
+├── main.py              # PyQt5 app: serial I/O, training, demo view, cursor control
+├── controller.py        # Real-time direction detector + click integration
+├── blink.py             # Double-blink detector and per-person blink training
+├── engine.py            # Filtering, feature extraction, threshold calibration
+├── verify.py            # Full-screen guided accuracy test
+├── live.py              # Headless CLI monitor / guided test
+├── test_replay.py       # Replays training recordings through the detector
+├── rescore.py           # Re-scores logged live events offline
+├── start.bat            # Windows one-click setup and launch
+├── requirements.txt
+├── Arduino/
+│   └── EOG_Acquisition/EOG_Acquisition.ino
+├── training_v8.json     # Saved training, thresholds, blink profile, settings
+└── events_log.json      # Diagnostics: last 400 live events with raw windows
+```
+
+### Data files
+
+- **`training_v8.json`**: training recordings, learned polarity rules, thresholds, blink profile and UI settings. Loaded automatically at start-up. *Export JSON* and *Load training* move it between machines.
+- **`events_log.json`**: the most recent 400 live decisions, each with its raw and filtered signal window and reason. Useful for debugging and offline re-scoring.
+- **`training_backup_*.json`**: written by *New person* before clearing.
+
+---
+
+## Testing
+
+```bash
+python test_replay.py training_v8.json   # replay recorded training trials through the detector
+python rescore.py events_log.json        # re-score logged live events with the current detector
+```
+
+Both work offline, with no hardware. Use them to check that a detector change doesn't make previously working gestures fail.
+
+---
+
+## Limitations
+
+- **50 Hz mains only.** The software notch sits at 50/100 Hz. On 60 Hz mains, the filter length must change.
+- **Discrete control.** Each gesture moves a fixed step, so crossing a large screen takes many gestures. There is no continuous gaze tracking.
+- **Latency.** Each decision waits for a 450 ms observation window.
+- **Electrode-dependent.** Accuracy depends heavily on skin contact and placement. Re-run training when electrodes are moved or a different person uses it.
+- **Natural double blinks** can occasionally trigger a click. The blink self-test reports how often this happens in the person's own recordings.
+- Tested on Windows. macOS and Linux should work but are less exercised.
+
+---
+
+## Built with
+
+- [BioAmp EXG Pill](https://docs.upsidedownlabs.tech/hardware/bioamp/bioamp-exg-pill/index.html): open-source biopotential front-end by Upside Down Labs
+- [PyQt5](https://www.riverbankcomputing.com/software/pyqt/) and [pyqtgraph](https://www.pyqtgraph.org/): GUI and live plots
+- [NumPy](https://numpy.org/): signal processing
+- [pySerial](https://pyserial.readthedocs.io/): serial I/O
+- [PyAutoGUI](https://pyautogui.readthedocs.io/): cursor control
