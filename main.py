@@ -18,6 +18,29 @@ MAX_EVENTS=400                        # hard cap: the log no longer grows foreve
 DIR={'LEFT':(-1,0),'RIGHT':(1,0),'UP':(0,-1),'DOWN':(0,1)}
 mouse.FAILSAFE=True
 mouse.PAUSE=0
+STATUS={'WARMUP':'Initializing baseline','RECOVERY':'Waiting for signal to settle','IDLE':'Ready for eye movement','RECORDING':'Analyzing movement'}
+ARROWS={'LEFT':'←','RIGHT':'→','UP':'↑','DOWN':'↓','CLICK':'◉'}
+
+class GlobalEsc:
+    """Esc pressed anywhere on the desktop, not only in this app (Windows).
+
+    Desktop control runs while other apps have keyboard focus, so a Qt
+    shortcut never fires. On other platforms this always reports False and the
+    PyAutoGUI corner fail-safe remains the way to stop."""
+    def __init__(self):
+        self.down=False
+        try:
+            import ctypes;self.user32=ctypes.windll.user32
+        except (ImportError,AttributeError):self.user32=None
+    @property
+    def available(self):return self.user32 is not None
+    def pressed(self):
+        if self.user32 is None:return False
+        now=bool(self.user32.GetAsyncKeyState(0x1B)&0x8000)
+        edge=now and not self.down;self.down=now
+        return edge
+    def reset(self):
+        self.down=True if self.user32 is None else bool(self.user32.GetAsyncKeyState(0x1B)&0x8000)
 
 class Guide(Q.QWidget):
     def __init__(self,cancel):
@@ -102,15 +125,58 @@ class Demo(Q.QWidget):
         text(48,666,1104,32,self.reason,18,'#60a5fa' if clicking else ('#fbbf24' if self.label is None else '#86efac'))
         text(48,701,1104,25,'Escape or Stop control returns to the main application  •  Blink clicking '+('ARMED — double blink to click' if self.blink_enabled else 'disabled'),14,'#94a3b8')
 
+class Hud(Q.QWidget):
+    """Small always-on-top status panel for control on the normal desktop.
+
+    It never takes focus and is transparent to input, so mouse.click() and the
+    user's own clicks reach the application underneath it."""
+    W,H,MARGIN=300,150,16
+    def __init__(self,global_esc):
+        super().__init__(None,C.Qt.FramelessWindowHint|C.Qt.WindowStaysOnTopHint|C.Qt.Tool|C.Qt.WindowTransparentForInput|C.Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(C.Qt.WA_TranslucentBackground);self.setAttribute(C.Qt.WA_ShowWithoutActivating)
+        self.setWindowTitle('IntelliGaze HUD');self.resize(self.W,self.H);self.global_esc=global_esc
+        geo=Q.QApplication.primaryScreen().availableGeometry()
+        self.move(geo.right()-self.W-self.MARGIN,geo.top()+self.MARGIN)
+        self.last_label='—';self.flash_until=0;self.click=False;self.count=0;self.clicks=0
+        self.state='WARMUP';self.armed=False;self.shown=None
+    def event_result(self,result):
+        if result['label']:
+            self.last_label=result['label'];self.count+=1;self.click=False;self.flash_until=time.monotonic()+.8
+        self.refresh()
+    def click_result(self,result,sent):
+        self.last_label='CLICK';self.clicks+=1;self.click=True;self.flash_until=time.monotonic()+.8;self.refresh()
+    def readings(self,raw,values,controller):
+        self.state=controller.state;self.armed=controller.arbiter is not None;self.refresh()
+    def refresh(self):
+        key=(self.last_label,self.state,self.count,self.clicks,self.armed,time.monotonic()<self.flash_until)
+        if key!=self.shown:self.shown=key;self.update()     # repaint only on change
+    def paintEvent(self,e):
+        p=G.QPainter(self);p.setRenderHint(G.QPainter.Antialiasing)
+        flash=time.monotonic()<self.flash_until
+        accent=G.QColor('#60a5fa' if self.click else '#4ade80')
+        p.setPen(G.QPen(accent if flash else G.QColor('#334155'),2));p.setBrush(G.QColor(16,24,39,218))
+        p.drawRoundedRect(C.QRectF(1,1,self.W-2,self.H-2),14,14)
+        def text(x,y,w,h,s,size,color,bold=False,align=C.Qt.AlignLeft|C.Qt.AlignVCenter):
+            f=G.QFont('Segoe UI');f.setPixelSize(size);f.setBold(bold);p.setFont(f);p.setPen(G.QColor(color));p.drawText(C.QRectF(x,y,w,h),int(align),s)
+        live=self.state not in ('WARMUP',)
+        text(16,10,200,24,'IntelliGaze',16,'#f1f5f9',True)
+        p.setPen(C.Qt.NoPen);p.setBrush(G.QColor('#4ade80' if live else '#fbbf24'));p.drawEllipse(C.QPointF(124,22),5,5)
+        text(134,10,150,24,'LIVE' if live else 'STARTING',12,'#94a3b8',True)
+        label=self.last_label;arrow=ARROWS.get(label,'')
+        text(16,38,268,50,(arrow+'  '+label).strip(),34,accent.name() if flash else '#cbd5e1',True)
+        text(16,90,268,20,STATUS.get(self.state,self.state),13,'#93c5fd')
+        text(16,110,268,20,f'moves {self.count}  ·  clicks {self.clicks}'+('  ·  blink click on' if self.armed else ''),12,'#94a3b8')
+        text(16,110,268,20,'Esc = stop' if self.global_esc else 'corner = stop',12,'#fbbf24',True,C.Qt.AlignRight|C.Qt.AlignVCenter)
+
 class App(Q.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('IntelliGaze Studio Simple');self.resize(1050,760);self.ser=None;self.buf=b'';self.last=0;self.mode='idle';self.profile=None;self.records=[];self.guide=None;self.raw=deque(maxlen=1250);self.events=deque(maxlen=MAX_EVENTS);self.animation=None;self.pending=deque(maxlen=2);self.controller=None;self.demo=None;self.verifier=None;self.blink_profile=None
+        super().__init__();self.setWindowTitle('IntelliGaze Studio Simple');self.resize(1050,760);self.ser=None;self.buf=b'';self.last=0;self.mode='idle';self.profile=None;self.records=[];self.guide=None;self.raw=deque(maxlen=1250);self.events=deque(maxlen=MAX_EVENTS);self.animation=None;self.pending=deque(maxlen=2);self.controller=None;self.demo=None;self.verifier=None;self.blink_profile=None;self.esc=GlobalEsc()
         root=Q.QWidget();self.setCentralWidget(root);l=Q.QVBoxLayout(root)
         title=Q.QLabel('IntelliGaze Studio  /  Simple');title.setStyleSheet('font-size:30px;font-weight:700');l.addWidget(title);l.addWidget(Q.QLabel('Independent channels • four directions • threshold crossings • optional double-blink click'))
         row=Q.QHBoxLayout();l.addLayout(row);self.port=Q.QComboBox();self.port.setEditable(True);row.addWidget(self.port);self.refresh();self.button(row,'Refresh ports',self.refresh);self.button(row,'Connect',self.connect);self.status=Q.QLabel('Disconnected');row.addWidget(self.status,1)
         row=Q.QHBoxLayout();l.addLayout(row);self.reps=Q.QSpinBox();self.reps.setRange(5,20);self.reps.setValue(5);row.addWidget(Q.QLabel('Samples / gesture'));row.addWidget(self.reps);self.step=Q.QSpinBox();self.step.setRange(10,300);self.step.setValue(70);row.addWidget(Q.QLabel('Cursor step (px)'));row.addWidget(self.step);self.lockout=Q.QSpinBox();self.lockout.setRange(200,4000);self.lockout.setSingleStep(100);self.lockout.setValue(300);row.addWidget(Q.QLabel('Same direction guard (ms)'));row.addWidget(self.lockout);row.addStretch()
         row=Q.QHBoxLayout();l.addLayout(row)
-        for name,fn in [('Load training',self.load),('Export JSON',self.export),('Test gestures',lambda:self.start('test')),('Start control',lambda:self.start('control')),('Stop control',self.stop)]:self.button(row,name,fn)
+        for name,fn in [('Load training',self.load),('Export JSON',self.export),('Test gestures',lambda:self.start('test')),('Start control',lambda:self.start('control')),('Demo view (full screen)',lambda:self.start('control','full')),('Stop control',self.stop)]:self.button(row,name,fn)
         for group in (LABELS,):
             row=Q.QHBoxLayout();l.addLayout(row)
             for label in group:self.button(row,'Train '+label,lambda _,g=label:self.calibrate(g))
@@ -185,7 +251,9 @@ class App(Q.QMainWindow):
         self.mode='idle';self.animation=None;self.pending.clear()
         if self.guide:self.guide.hide();self.guide.deleteLater();self.guide=None
         if self.demo:
-            demo=self.demo;self.demo=None;demo.hide();demo.deleteLater();self.raise_();self.activateWindow()
+            demo=self.demo;self.demo=None;demo.hide();demo.deleteLater()
+            if self.isMinimized():self.showNormal()
+            self.raise_();self.activateWindow()
         if self.verifier:
             v=self.verifier;self.verifier=None;v.hide();v.deleteLater();self.raise_();self.activateWindow()
         self.message.setText('Stopped — mouse disabled')
@@ -329,15 +397,19 @@ class App(Q.QMainWindow):
                 self.save();self.message.setText('Training loaded')
             self.note(str(model))
         except Exception as e:self.note('Cannot load: '+str(e))
-    def start(self,mode):
+    def start(self,mode,view='hud'):
         if not self.ready() or not self.profile or not self.profile['rules']:self.note('Connect Arduino and train at least one direction (3 valid samples).');return
         self.stop();self.mode=mode;rules=self.profile['rules'];self.active_settings=self.settings()
         self.controller=Controller(rules,{k:b.value() for k,b in self.threshold_boxes.items()},min_ms=self.min_ms.value(),lock_ms=self.lockout.value(),reject_bipolar=self.bipolar.isChecked(),return_ms=self.return_ms.value(),
                                    return_motion=self.return_motion.isChecked(),hold_ms=self.hold_ms.value(),blink_gap_ms=self.blink_gap.value(),
                                    blink_click=self.blink_click.isChecked(),blink_settings=self.blink_settings())
         self.message.setText(mode.upper()+' — look straight for one second');self.note(str(self.profile))
-        if mode=='control':
+        self.esc.reset()                     # ignore an Esc already held down
+        if mode=='control' and view=='full':
             self.demo=Demo(self.stop);self.demo.showFullScreen();self.demo.raise_();self.demo.activateWindow();self.demo.setFocus()
+        elif mode=='control':
+            self.demo=Hud(self.esc.available);self.demo.show();self.showMinimized()
+            self.message.setText('CONTROL — on desktop. '+('Esc stops.' if self.esc.available else 'Move the mouse into a screen corner to stop.'))
         elif mode=='verify':
             self.verifier=Verify(self.stop,reps=self.verify_reps.value(),clicks=self.blink_click.isChecked())
             self.verifier.showFullScreen();self.verifier.raise_();self.verifier.activateWindow();self.verifier.setFocus()
@@ -436,6 +508,8 @@ class App(Q.QMainWindow):
                     self.demo.readings(x[-1],values,self.controller)
                 self.status.setText(f'A0: {x[-1,0]}   A1: {x[-1,1]}' if self.ready() else 'No incoming data')
             if not self.ready() and self.mode!='idle':self.stop();self.note('Serial stream lost — control stopped')
+            if self.mode=='control' and self.esc.pressed():
+                self.stop();self.note('Stopped with Esc');return
             if self.mode in ('test','control'):self.dispatch()
         except (serial.SerialException,OSError,mouse.FailSafeException) as e:self.stop();self.note(str(e))
     def closeEvent(self,e):

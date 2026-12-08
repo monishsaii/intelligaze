@@ -126,9 +126,10 @@ Select the serial port (e.g. `COM3` or `/dev/tty.usbserial-*`) and press **Conne
 
 ### Control
 
-**Start control** opens a full-screen live view: readings, detected direction, decision reason and click count. The mouse is now live. Press **Esc** or **Stop control** to return.
+- **Start control** runs on your normal desktop. The main window minimises and a small panel appears in the top-right corner, showing the last command, status and click count. The panel never takes keyboard focus and clicks pass straight through it, so you can use any app underneath. Press **Esc** anywhere to stop; this global hotkey is Windows only.
+- **Demo view (full screen)** opens a large presentation screen with live readings, the detected direction, the decision reason and counts. The mouse is live here too. Press **Esc** or **Stop control** to return.
 
-The PyAutoGUI fail-safe stays enabled: moving the mouse into a screen corner aborts control.
+The PyAutoGUI fail-safe stays enabled on every platform: moving the mouse into a screen corner aborts control.
 
 ### Advanced settings
 
