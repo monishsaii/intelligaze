@@ -12,6 +12,3 @@ venv/
 # App-generated files
 *.tmp
 training_backup_*.json
-
-# Not part of the code repo
-IntelliGaze_PhaseII_PPT_Content.md
