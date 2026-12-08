@@ -1,0 +1,17 @@
+# Secrets
+.env
+.env.*
+*.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# App-generated files
+*.tmp
+training_backup_*.json
+
+# Not part of the code repo
+IntelliGaze_PhaseII_PPT_Content.md
